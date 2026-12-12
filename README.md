@@ -1,7 +1,7 @@
 # GitTools
 GitTools is an experimental tool for discovering and manipulating multiple GitHub repositories simultaneously. It can be useful if the code owner has more than one repositories that need to be modified in parallel.
 
-GitTools is a command line application that runs on your machine and uses git.exe.
+GitTools requires the .NET 10 runtime and `git.exe`. To build the solution from source, install the .NET 10 SDK.
 
 # INSTALLATION
 
