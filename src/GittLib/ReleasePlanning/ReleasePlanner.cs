@@ -37,10 +37,10 @@ public sealed class ReleasePlanner(IPackageFeed feed)
             var step = new RepositoryRelease(repo, items);
             foreach (var project in repo.Projects)
                 foreach (var error in project.DiscoveryErrors)
-                    step.Errors.Add($"{project.PrjPath}: {error}");
+                    step.Warnings.Add($"{project.PrjPath}: {error}");
             foreach (var item in items.Where(i => i.Problem != null))
-                step.Errors.Add($"{item.Location}: {item.Id} {item.Component.Version}: {item.Problem}");
-            if (step.Errors.Count == 0 && items.All(i => i.Status == ReleaseStatus.Published))
+                step.Warnings.Add($"{item.Location}: {item.Id} {item.Component.Version}: {item.Problem}");
+            if (step.Warnings.Count == 0 && items.All(i => i.Status == ReleaseStatus.Published))
                 continue;
             graph.Add(repo);
             releases.Add(repo, step);
@@ -53,9 +53,9 @@ public sealed class ReleasePlanner(IPackageFeed feed)
                 step.Prerequisites.Add(dep, graph.Reasons(step.Repository, dep).ToArray());
         }
 
-        var blocked = releases.Values.Where(s => s.Errors.Count > 0).Select(s => s.Repository).ToHashSet();
-        var order = graph.Sort(blocked, (repo, error) => releases[repo].Errors.Add(error),
-            (repo, dependency) => releases[repo].Errors.Add($"Waiting for {dependency.Name}."));
+        var blocked = releases.Values.Where(s => s.Warnings.Count > 0).Select(s => s.Repository).ToHashSet();
+        var order = graph.Sort(blocked, (repo, error) => releases[repo].Warnings.Add(error),
+            (repo, dependency) => releases[repo].WaitingFor.Add(dependency));
 
         // Do not turn the availability of an upgrade into a new release of every consumer.
         var followUp = repos.Where(r => !releases.ContainsKey(r)).SelectMany(r => r.Projects)
@@ -165,7 +165,7 @@ public sealed class ReleasePlanner(IPackageFeed feed)
         }
 
         ReportPublishedConsumers(step, changes);
-        step.BuildOrder = build.Sort(new(), (node, error) => step.Errors.Add($"{node}: {error}"));
+        step.BuildOrder = build.Sort(new(), (node, error) => step.Warnings.Add($"{node}: {error}"));
 
         string Build(Project project) =>
             (project.PrjPath.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase) ? "Prepare " : "Build ") +
@@ -183,10 +183,10 @@ public sealed class ReleasePlanner(IPackageFeed feed)
             if (!step.BuildProjects.Add(project))
                 return;
             foreach (var error in project.ReferenceErrors)
-                step.Errors.Add($"{project.PrjPath}: {error}");
+                step.Warnings.Add($"{project.PrjPath}: {error}");
             if (project.Repository != repo)
                 foreach (var error in project.DiscoveryErrors)
-                    step.Errors.Add($"{project.PrjPath}: {error}");
+                    step.Warnings.Add($"{project.PrjPath}: {error}");
             var node = Build(project);
             build.Add(node);
             foreach (var dep in project.Dependencies)
@@ -228,7 +228,7 @@ public sealed class ReleasePlanner(IPackageFeed feed)
             var simple = NuGetVersion.TryParse(reference.Version, out var current);
             if (!VersionRange.TryParse(reference.Version, out var range))
             {
-                step.Errors.Add($"{reason}, missing or invalid constraint '{reference.Version}'.");
+                step.Warnings.Add($"{reason}, missing or invalid constraint '{reference.Version}'.");
                 return;
             }
 
@@ -239,14 +239,14 @@ public sealed class ReleasePlanner(IPackageFeed feed)
 
             if (item.Status == ReleaseStatus.Published)
             {
-                step.Errors.Add($"{reason}, no published version satisfies {reference.Version}.");
+                step.Warnings.Add($"{reason}, no published version satisfies {reference.Version}.");
                 return;
             }
             if (item.Status != ReleaseStatus.Publish || target == null || available == null)
             {
                 if (provider != repo)
                     RequirePackage(item, reason);
-                step.Errors.Add($"Unresolved dependency: {reason}");
+                step.Warnings.Add($"Unresolved dependency: {reason}");
                 return;
             }
 
@@ -255,7 +255,7 @@ public sealed class ReleasePlanner(IPackageFeed feed)
                 if (current > target)
                 {
                     if (range.FindBestMatch(available) == null)
-                        step.Errors.Add($"{reason}, but the requested version {current} is newer.");
+                        step.Warnings.Add($"{reason}, but the requested version {current} is newer.");
                     return;
                 }
                 if (current != target)
@@ -267,7 +267,7 @@ public sealed class ReleasePlanner(IPackageFeed feed)
             }
             else if (range.FindBestMatch([target]) == null)
             {
-                step.Errors.Add($"{reason}, incompatible constraint {reference.Version}.");
+                step.Warnings.Add($"{reason}, incompatible constraint {reference.Version}.");
                 return;
             }
 
@@ -304,7 +304,7 @@ public sealed class ReleasePlanner(IPackageFeed feed)
             step.NeedsNewTarget.Add(item);
             indirect.ExceptWith(direct);
             var details = direct.Select(d => $"Direct    {d}").Concat(indirect.Select(d => $"Indirect  {d}"));
-            step.Errors.Add($"{item.Id} {item.Component.Version} is already published. Set a new target in {item.Location} for the changed dependencies." +
+            step.Warnings.Add($"{item.Id} {item.Component.Version} is already published and its dependencies will change." +
                 Environment.NewLine + string.Join(Environment.NewLine, details));
 
             void Collect(Project project)

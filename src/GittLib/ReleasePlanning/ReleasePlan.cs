@@ -22,9 +22,14 @@ public sealed class RepositoryRelease(Repository repository, IReadOnlyList<Relea
     public Dictionary<Repository, string[]> Prerequisites { get; } = new();
     public HashSet<ReleasePackage> RequiredPackages { get; } = new();
     public HashSet<ReferenceUpdate> Updates { get; } = new();
-    public HashSet<string> Errors { get; } = new();
+    public HashSet<string> Warnings { get; } = new();
+    public HashSet<Repository> WaitingFor { get; } = new();
+
+    // Keep the combined readiness diagnostics available to existing planner callers.
+    public IReadOnlyCollection<string> Errors => Warnings
+        .Concat(WaitingFor.Select(r => $"Waiting for {r.Name}.")).ToArray();
     internal HashSet<Project> BuildProjects { get; } = new();
-    internal HashSet<ReleasePackage> NeedsNewTarget { get; } = new();
+    public HashSet<ReleasePackage> NeedsNewTarget { get; } = new();
 }
 
 public sealed record ReleasePlan(IReadOnlyList<RepositoryRelease> Steps,
@@ -37,7 +42,7 @@ public sealed record ReleasePlan(IReadOnlyList<RepositoryRelease> Steps,
     // A cycle and its downstream consumers cannot be assigned a stage.
     public IEnumerable<ReleaseStage> GetWorkflow()
     {
-        var remaining = Steps.Concat(Blocked).OrderBy(s => s.Errors.Count != 0)
+        var remaining = Steps.Concat(Blocked).OrderBy(s => s.Warnings.Count != 0 || s.WaitingFor.Count != 0)
             .ThenBy(s => s.Repository.Name, StringComparer.Ordinal)
             .ThenBy(s => s.Repository.Path, StringComparer.Ordinal).ToList();
         var scheduled = new HashSet<Repository>();

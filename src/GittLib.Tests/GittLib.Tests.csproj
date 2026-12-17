@@ -11,5 +11,6 @@
     <PackageReference Include="MSTest.TestAdapter" Version="4.1.0" />
     <PackageReference Include="MSTest.TestFramework" Version="4.1.0" />
     <ProjectReference Include="..\GittLib\GittLib.csproj" />
+    <ProjectReference Include="..\GitT\GitT.csproj" />
   </ItemGroup>
 </Project>

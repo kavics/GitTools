@@ -198,23 +198,26 @@ The local version sets the target. For example, both `1.3.0` and `1.3.0-rc.2` ta
 | `1.3.0-rc.2` | No | Finalize and publish `1.3.0` |
 | `1.3.0-rc.2` | Yes | Resolve the version conflict |
 
-The workflow groups repositories into dependency stages. Repositories in the same stage can proceed independently. A later release waits only for its listed prerequisites. `READY` means the release can start now. `AFTER PREREQUISITES` means the prerequisite versions must first be verified in the target feed.
+The workflow groups repositories into dependency stages. Repositories in the same stage can proceed independently. The summary uses `[BLOCKED by Libraries]` when a step must wait for the Libraries release. Check the named releases and required package versions in the target feed before proceeding.
 
-`BLOCKED` entries show proposed changes for review. Resolve the reported issues and rerun the simulation with the same source before releasing an affected repository. A dependency cycle and the repositories waiting on it remain unscheduled. An independent release can still proceed.
+Each count shows the packages to release in that step out of all packages in the repository. For example, `(3/5, 1 needs a new target)` means three packages require a release and one of those three still needs a version. Invalid or unverified versions appear separately as `unresolved` and count only toward the total.
+
+Each step lists its warnings and numbered tasks. Local work such as fixing an invalid version or choosing an unpublished target can start immediately. After addressing warnings, rerun the simulation with the same source to confirm the full set of packages before publication. A dependency cycle and the repositories waiting on it remain unscheduled until the cycle is resolved.
 
 Each release covers the whole repository. Finalize the target versions, update references, and follow the build and pack order. A package needed by another project in the same repository can be staged in a temporary local feed. Test the result, publish the listed packages together and verify the entire release. Already published versions are excluded from the upload list.
 
-A repository can appear again in a final `COMMIT ONLY` stage. For example, a library repository may also contain an application that uses a plugin built against the new library. Release the library first, then the plugin. Once the plugin is available, update the application, restore, build, test and commit the changed references in the library repository. The final step requires no new package release. RSIM only describes the commit.
+A repository can appear again with zero packages to release, for example `Libraries (0/5)`. A library repository may also contain an application that uses a plugin built against the new library. Release the library first, then the plugin. Once the plugin is available, update the application, restore, build, test and commit the changed references in the library repository. RSIM only describes the commit.
 
-This applies to projects outside the package build when their package provider depends directly or indirectly on the project's repository. Shared version files are listed once. A blocked provider leaves the commit in preview until its release is verified. Save the workflow before publishing so the final updates remain available after the feed changes.
+This applies to projects outside the package build when their package provider depends directly or indirectly on the project's repository. Shared version files are listed once. Verify the provider's release before applying the commit. Save the workflow before publishing so the final updates remain available after the feed changes.
 
 ```text
 RELEASE WORKFLOW
 Release each repository as a unit. Independent releases can run in parallel.
-  Stage 1  Libraries [READY]
-  Stage 2  Clients [AFTER PREREQUISITES]
+Package counts show how many to release out of the repository total.
+  Stage 1  Libraries (1/1)
+  Stage 2  Clients (1/1) [BLOCKED by Libraries]
 
-STAGE 1  Libraries  [READY]
+STAGE 1  Libraries
   1. Prepare the final package versions
      Acme.Core  1.3.0-rc.2 -> 1.3.0  Core\Core.csproj
   2. Build and pack in this order
@@ -225,7 +228,7 @@ STAGE 1  Libraries  [READY]
      Acme.Core 1.3.0
   5. Verify every published version in the target feed before starting dependent releases.
 
-STAGE 2  Clients  [AFTER PREREQUISITES]
+STAGE 2  Clients
   1. Verify prerequisite releases in the target feed
      Libraries  Acme.Core 1.3.0
   2. Prepare the final package versions
@@ -245,4 +248,4 @@ For a repository being released, simple internal package references are advanced
 
 Both `-G` and `-RSIM` use the installed .NET SDK to evaluate trusted SDK projects with `dotnet msbuild` in Release configuration. They also read `.nuspec` and `packages.config` files. Use an SDK supporting MSBuild's `-getProperty` and `-getItem` options. Keep simulation separate from `-D`, `-G`, `-R` and `-P`.
 
-The command returns 0 for a complete or empty plan, 1 for an incomplete plan or execution error, and 2 for invalid option combinations. A blocked plan shows the dependency path and distinguishes cycle members from repositories waiting on them.
+The command returns 0 when it generates a workflow, including an empty workflow or one with warnings. Check the warnings and prerequisites before publishing. Execution failures return 1 and invalid option combinations return 2.

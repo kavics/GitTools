@@ -52,8 +52,6 @@ namespace GitT.Commands
                     Context.GithubContainer, false, new Progress<string>(), evaluateProjects: true, explicitNuspecOnly: true);
                 var plan = new ReleasePlanner(feed).PlanAsync(repositories).GetAwaiter().GetResult();
                 ReleasePlanWriter.Write(plan, Out);
-                if (!plan.CanRelease)
-                    Environment.ExitCode = 1;
                 return;
             }
 

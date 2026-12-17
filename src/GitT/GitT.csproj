@@ -36,6 +36,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="GittLib.Tests" />
     <ProjectReference Include="..\GittLib\GittLib.csproj" />
   </ItemGroup>
 

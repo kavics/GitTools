@@ -1,3 +1,4 @@
+using GitT.Commands;
 using Kavics.GittLib.Models;
 using Kavics.GittLib.ReleasePlanning;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -36,6 +37,98 @@ public sealed class ReleasePlannerTests
 
     private static void Uses(Project project, string id, string version = "1.0.0") =>
         project.Packages.Add(new Package(id, version, null, project));
+
+    private static string WriteWorkflow(ReleasePlan plan)
+    {
+        using var output = new StringWriter();
+        ReleasePlanWriter.Write(plan, output);
+        return output.ToString().ReplaceLineEndings("\n");
+    }
+
+    [TestMethod]
+    public async Task LocalWarningsProduceTasksAndOnlyDependenciesAreNamedAsBlockers()
+    {
+        var storage = new Repository("Storage");
+        Add(storage, "Documents", "7.2");
+        var security = new Repository("Security");
+        Add(security, "Access", "4.3.2-alpha.5");
+        Uses(Add(security, "Store", "3.2.0"), "Access", "4.3.1");
+        _feed.Versions["Store"] = ["3.2.0"];
+        var library = new Repository("Library");
+        Uses(Add(library, "Api", "2.0.0-dev"), "Access", "4.3.1");
+        Add(library, "Stable");
+        _feed.Versions["Stable"] = ["1.2.3"];
+        var plugin = new Repository("Plugin");
+        var module = Add(plugin, "Search", "2.4.0-rc.2");
+        Uses(module, "Api");
+        Uses(module, "Access", "4.3.1");
+        Uses(Add(library, "Dashboard", null), "Search", "2.4.0-rc.1");
+
+        var plan = await new ReleasePlanner(_feed).PlanAsync([plugin, library, security, storage]);
+        var workflow = WriteWorkflow(plan);
+        Assert.StartsWith("RELEASE WORKFLOW\n", workflow);
+        Assert.Contains("Stage 1  Security (2/2, 1 needs a new target), Storage (0/1, 1 unresolved)\n", workflow);
+        Assert.Contains("Stage 2  Library (1/2) [BLOCKED by Security]\n", workflow);
+        Assert.Contains("Stage 3  Plugin (1/1) [BLOCKED by Library, Security]\n", workflow);
+        Assert.Contains("Stage 4  Library (0/2) [BLOCKED by Plugin]\n", workflow);
+        Assert.AreEqual(3, workflow.Split("BLOCKED").Length - 1);
+        foreach (var token in new[] { "ERROR", "STOP", "BLOCKERS", "Waiting for ", "INCOMPLETE", "COMMIT ONLY" })
+            Assert.IsFalse(workflow.Contains(token), token);
+        Assert.Contains("WARNING  Documents.csproj: Documents 7.2", workflow);
+        Assert.Contains("Set a valid X.Y.Z version for Documents in Documents.csproj.", workflow);
+        Assert.Contains("WARNING  Store 3.2.0 is already published", workflow);
+        Assert.Contains("Access 4.3.1 -> 4.3.2", workflow);
+        Assert.Contains("Choose an unpublished target version for Store in Store.csproj.", workflow);
+        Assert.Contains("Verify prerequisite releases in the target feed\n     Security  Access 4.3.2", workflow);
+        Assert.Contains("commit the reference updates in Library", workflow);
+        Assert.IsFalse(workflow.Contains("Publish these packages together\n     Access"));
+    }
+
+    [TestMethod]
+    public async Task WorkflowSeparatesNewTargetsFromUnverifiedPackages()
+    {
+        var repo = new Repository("Tools");
+        Add(repo, "First", "1.2.3-rc.1");
+        Add(repo, "Second", "2.3.4-dev");
+        Add(repo, "Unavailable");
+        Add(repo, "Ready");
+        _feed.Versions["First"] = ["1.2.3"];
+        _feed.Versions["Second"] = ["2.3.4"];
+        _feed.Unreachable = "Unavailable";
+
+        var workflow = WriteWorkflow(await new ReleasePlanner(_feed).PlanAsync([repo]));
+        Assert.Contains("Stage 1  Tools (3/4, 2 need new targets, 1 unresolved)\n", workflow);
+        Assert.IsFalse(workflow.Contains("BLOCKED"));
+    }
+
+    [TestMethod]
+    public async Task WorkflowNamesPendingPrerequisitesEvenWhenTheProviderHasNoWarnings()
+    {
+        var a = new Repository("A");
+        var b = new Repository("B");
+        Add(a, "Core");
+        Uses(Add(b, "Client"), "Core");
+        var workflow = WriteWorkflow(await new ReleasePlanner(_feed).PlanAsync([b, a]));
+        Assert.Contains("Stage 1  A (1/1)\n", workflow);
+        Assert.Contains("Stage 2  B (1/1) [BLOCKED by A]\n", workflow);
+        Assert.IsFalse(workflow.Contains("WARNING"));
+        Assert.Contains("Publish these packages together\n     Client 1.2.3", workflow);
+    }
+
+    [TestMethod]
+    public async Task WorkflowShowsTheCycleAsAWarningAndDoesNotSchedulePublication()
+    {
+        var a = new Repository("A");
+        var b = new Repository("B");
+        Uses(Add(a, "One"), "Two");
+        Uses(Add(b, "Two"), "One");
+        var workflow = WriteWorkflow(await new ReleasePlanner(_feed).PlanAsync([b, a]));
+        Assert.Contains("A (1/1) [BLOCKED by B]", workflow);
+        Assert.Contains("B (1/1) [BLOCKED by A]", workflow);
+        Assert.Contains("WARNING  Cycle:", workflow);
+        Assert.Contains("Resolve the dependency cycle", workflow);
+        Assert.IsFalse(workflow.Contains("Publish these packages"));
+    }
 
     [TestMethod]
     [DataRow("0.0.0", "0.0.0")]
@@ -272,8 +365,7 @@ public sealed class ReleasePlannerTests
         var plan = await new ReleasePlanner(_feed).PlanAsync([repo]);
         var error = plan.Blocked.Single().Errors.Single();
         Assert.Contains("UI 1.2.3 is already published", error);
-        Assert.Contains("new target", error);
-        Assert.Contains("UI.csproj for the changed dependencies", error);
+        Assert.Contains("Choose an unpublished target version for UI in UI.csproj.", WriteWorkflow(plan));
         Assert.Contains("Core 1.5.0 -> 2.0.0 (UI.csproj)", error);
     }
 
