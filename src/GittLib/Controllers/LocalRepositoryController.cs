@@ -1,4 +1,4 @@
-﻿using System.Configuration;
+﻿using System.Xml.Linq;
 using Kavics.GittLib.Models;
 using System.Xml;
 
@@ -7,7 +7,8 @@ namespace Kavics.GittLib.Controllers;
 public interface ILocalRepositoryController
 {
     IEnumerable<RepositoryInfo> GetRepositoriesForStatusCommand(string path, bool fetch);
-    Repository[] DiscoverRepositories(string githubContainerPath, bool nuget, IProgress<string> progress);
+    Repository[] DiscoverRepositories(string githubContainerPath, bool nuget, IProgress<string> progress,
+        bool evaluateProjects = false, bool explicitNuspecOnly = false);
 }
 
 public class LocalRepositoryController : ILocalRepositoryController
@@ -136,157 +137,182 @@ public class LocalRepositoryController : ILocalRepositoryController
         return value2 > value1 ? value2 : value1;
     }
 
-    public Repository[] DiscoverRepositories(string githubContainerPath, bool nuget, IProgress<string> progress)
+    public Repository[] DiscoverRepositories(string githubContainerPath, bool nuget, IProgress<string> progress,
+        bool evaluateProjects = false, bool explicitNuspecOnly = false)
     {
-        var repos = new List<Repository>();
-        var directories = Directory.GetDirectories(githubContainerPath);
-        if (directories.Any(d => Path.GetFileName(d) == ".git"))
+        var root = Path.GetFullPath(githubContainerPath);
+        if (IsUnderTestResults(root))
+            return [];
+
+        var git = Path.Combine(root, ".git");
+        var paths = Directory.Exists(git) || File.Exists(git) || Directory.EnumerateFiles(root, "*.csproj").Any()
+            ? new[] { root }
+            : Subdirectories(root).Order(StringComparer.Ordinal).ToArray();
+        var repos = paths.Select(path => new Repository(path)).ToArray();
+        var specs = explicitNuspecOnly ? null : new Dictionary<Repository, List<string>>();
+        foreach (var repo in repos)
         {
-            var repo = new Repository(githubContainerPath);
             progress.Report(repo.Name);
-            repos.Add(repo);
-            DiscoverRepository(repo.Path, repo, nuget);
-            ResolveProjectReferences(repo);
+            specs?.Add(repo, new());
+            DiscoverFiles(repo, repo.Path, specs?[repo]);
         }
-        else
+
+        var projects = repos.SelectMany(r => r.Projects).ToArray();
+        var options = new ParallelOptions { MaxDegreeOfParallelism = evaluateProjects ? 4 : 1 };
+        Parallel.ForEach(projects, options, project =>
         {
-            foreach (var dir in directories)
+            try
             {
-                var repo = new Repository(dir);
-                progress.Report(repo.Name);
-                repos.Add(repo);
-                DiscoverRepository(repo.Path, repo, nuget);
-                ResolveProjectReferences(repo);
-            }
-        }
-        return repos.ToArray();
-    }
-    private void DiscoverRepository(string directory, Repository repo, bool nuget)
-    {
-        foreach (var path in Directory.GetFiles(directory, "*.csproj"))
-        {
-            var project = new Project(repo, path);
-            repo.Projects.Add(project);
-            DiscoverProject(project, nuget);
-        }
-
-        foreach (var dir in Directory.GetDirectories(directory))
-        {
-            var name = Path.GetFileName(dir).ToLowerInvariant();
-            if (name == ".git" || name == ".github" || name == ".vs")
-                continue;
-            DiscoverRepository(dir, repo, nuget);
-        }
-    }
-    private void DiscoverProject(Project project, bool nuget)
-    {
-        ParseCsproj(project, nuget);
-
-        DiscoverComponents(project.Path, project, nuget);
-        foreach (var dir in Directory.GetDirectories(project.Path))
-            DiscoverComponents(dir, project, nuget);
-    }
-    private bool ParseCsproj(Project project, bool nuget)
-    {
-        var xml = new XmlDocument();
-        xml.Load(project.PrjPath);
-
-        var x = xml.SelectSingleNode("/Project[@Sdk='Microsoft.NET.Sdk']");
-        if (x == null)
-            x = xml.SelectSingleNode("/Project[@Sdk='Microsoft.NET.Sdk.Web']");
-
-        if (x == null)
-            return false;
-
-        var pkgId = xml.SelectSingleNode("/Project/PropertyGroup/PackageId")?.InnerText ?? project.Name;
-        var pkgVersion = xml.SelectSingleNode("/Project/PropertyGroup/Version")?.InnerText;
-        if (pkgVersion != null)
-        {
-            project.Version = pkgVersion;
-            var nugetVersion = nuget ? GetNugetOrgVersion(pkgId) : PublishedVersion.Empty;
-            var component = new Component(pkgId, pkgVersion, nugetVersion, project.PrjPath, project);
-            project.Components.Add(component);
-            //if (!_args.References)
-            //    PrintComponent(component);
-        }
-
-        // ReSharper disable once PossibleNullReferenceException
-        foreach (XmlElement packageElement in xml.SelectNodes("//PackageReference"))
-        {
-            var id = packageElement.Attributes["Include"]?.Value;
-            var version = packageElement.Attributes["Version"]?.Value;
-            if (!string.IsNullOrEmpty(id))
-                project.Packages.Add(new Package(id, version, null, project));
-        }
-        // ReSharper disable once PossibleNullReferenceException
-        foreach (XmlElement packageElement in xml.SelectNodes("//ProjectReference"))
-        {
-            var relativePath = packageElement.Attributes["Include"]?.Value;
-            if (!string.IsNullOrEmpty(relativePath))
-                project.ProjectReferences.Add(relativePath);
-        }
-
-        return true;
-    }
-    private void DiscoverComponents(string directory, Project project, bool nuget)
-    {
-        var nuSpecs = Directory.GetFiles(directory, "*.nuspec");
-        foreach (var nuSpec in nuSpecs)
-            project.Components.Add(ParseComponent(nuSpec, project, nuget));
-
-        var path = Directory.GetFiles(directory, "packages.config").FirstOrDefault();
-        if (path != null)
-            project.Packages.AddRange(ParsePackages(path, project));
-    }
-    private Component ParseComponent(string path, Project project, bool nuget)
-    {
-        var xml = new XmlDocument();
-        xml.Load(path);
-        var nsmgr = new XmlNamespaceManager(xml.NameTable);
-        nsmgr.AddNamespace("x", "http://schemas.microsoft.com/packaging/2012/06/nuspec.xsd");
-        var p = string.IsNullOrEmpty(xml.DocumentElement.NamespaceURI) ? "" : "x:";
-
-        var id = xml.SelectSingleNode($"//{p}metadata/{p}id", nsmgr)?.InnerText;
-        var version = xml.SelectSingleNode($"//{p}metadata/{p}version", nsmgr)?.InnerText;
-        var nugetVersion = nuget ? GetNugetOrgVersion(id) : PublishedVersion.Empty;
-        var component = new Component(id, version, nugetVersion, path, project);
-        //if (!_args.References)
-        //    PrintComponent(component);
-        return component;
-    }
-    private static IEnumerable<Package> ParsePackages(string path, Project project)
-    {
-        var xml = new XmlDocument();
-        xml.Load(path);
-        var packages = new List<Package>();
-        // ReSharper disable once PossibleNullReferenceException
-        foreach (XmlElement packageElement in xml.SelectNodes("//package"))
-        {
-            var id = packageElement.Attributes["id"]?.Value;
-            var version = packageElement.Attributes["version"]?.Value;
-            var targetFramework = packageElement.Attributes["targetFramework"]?.Value;
-            if (!string.IsNullOrEmpty(id))
-                packages.Add(new Package(id, version, targetFramework, project));
-        }
-
-        return packages;
-    }
-    private void ResolveProjectReferences(Repository repo)
-    {
-        foreach (var project in repo.Projects)
-        {
-            var prjDir = Path.GetDirectoryName(project.PrjPath);
-            foreach (var relativePath in project.ProjectReferences)
-            {
-                var targetPath = Path.GetFullPath(Path.Combine(prjDir, relativePath));
-                var targetProject = repo.Projects.FirstOrDefault(p => p.PrjPath == targetPath);
-                if (targetProject != null)
-                    project.Dependencies.Add(targetProject);
+                var xml = XDocument.Load(project.PrjPath);
+                if (evaluateProjects && (xml.Root?.Attribute("Sdk") != null ||
+                    xml.Root?.Elements().Any(e => e.Name.LocalName == "Sdk") == true))
+                    ProjectEvaluation.Read(project);
                 else
-                    continue;
+                    ParseProjectXml(project, xml, nuget);
+                var config = Path.Combine(project.Path, "packages.config");
+                if (File.Exists(config))
+                {
+                    foreach (var item in XDocument.Load(config).Descendants("package"))
+                        if (item.Attribute("id") is { } id)
+                            project.Packages.Add(new Package(id.Value, (string?)item.Attribute("version"),
+                                (string?)item.Attribute("targetFramework"), project, config));
+                }
+            }
+            catch (Exception ex) when (ex is IOException or XmlException or InvalidDataException or
+                System.Text.Json.JsonException or ArgumentException or System.ComponentModel.Win32Exception)
+            {
+                project.DiscoveryErrors.Add(ex.Message);
+            }
+        });
+
+        var byPath = projects.ToDictionary(p => p.PrjPath, PathComparer);
+        foreach (var project in projects)
+        {
+            foreach (var reference in project.ProjectReferences)
+            {
+                var target = Path.GetFullPath(reference.Replace('\\', Path.DirectorySeparatorChar), project.Path);
+                if (byPath.TryGetValue(target, out var dependency))
+                    project.Dependencies.Add(dependency);
+                else
+                    project.ReferenceErrors.Add($"Unresolved ProjectReference: {reference}");
+            }
+            if (project.NuspecFile is not { } path || IsUnderTestResults(path) ||
+                !(explicitNuspecOnly ? project.ProducesPackage : project.CanPack))
+                continue;
+            if (!File.Exists(path))
+                project.DiscoveryErrors.Add($"Missing NuspecFile: {path}");
+            else if (explicitNuspecOnly)
+                ReadSpec(project, path, nuget);
+        }
+
+        if (specs != null)
+            foreach (var (repo, pathsInRepo) in specs)
+                foreach (var path in pathsInRepo.Order(StringComparer.Ordinal))
+                    ReadDiscoveredSpec(repo, path, nuget);
+        return repos;
+    }
+
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    private const string TestResultsDirectory = "testresults";
+
+    private static bool IsUnderTestResults(string path) =>
+        path.Split(Path.DirectorySeparatorChar).Contains(TestResultsDirectory, StringComparer.OrdinalIgnoreCase);
+
+    private static IEnumerable<string> Subdirectories(string directory) =>
+        Directory.EnumerateDirectories(directory).Where(path =>
+            Path.GetFileName(path).ToLowerInvariant() is not (".git" or ".github" or ".vs" or "obj" or "bin"
+                or "packages" or "node_modules" or TestResultsDirectory) &&
+            !File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint));
+
+    private static void DiscoverFiles(Repository repo, string directory, List<string>? specs)
+    {
+        foreach (var file in Directory.EnumerateFiles(directory, "*.csproj").Order(StringComparer.Ordinal))
+            repo.Projects.Add(new Project(repo, file));
+        specs?.AddRange(Directory.EnumerateFiles(directory, "*.nuspec"));
+        foreach (var child in Subdirectories(directory).Order(StringComparer.Ordinal))
+            DiscoverFiles(repo, child, specs);
+    }
+
+    private void ParseProjectXml(Project project, XDocument xml, bool nuget)
+    {
+        string? Value(string name) =>
+            xml.Descendants().FirstOrDefault(e => e.Parent?.Name.LocalName == "PropertyGroup" && e.Name.LocalName == name)?.Value;
+
+        var emitsPackage = ProjectEvaluation.ReadPackageSettings(project, Value);
+        var version = Value("PackageVersion") ?? Value("Version");
+        if (version != null)
+        {
+            project.Version = version;
+            if (xml.Root?.Attribute("Sdk") != null && emitsPackage)
+            {
+                var id = Value("PackageId") ?? Value("AssemblyName") ?? project.Name;
+                project.Components.Add(new Component(id, version, nuget ? GetNugetOrgVersion(id) : PublishedVersion.Empty,
+                    project.PrjPath, project));
             }
         }
+        foreach (var item in xml.Descendants())
+        {
+            if (item.Attribute("Include") is not { } include)
+                continue;
+            if (item.Name.LocalName == "ProjectReference")
+                project.ProjectReferences.Add(include.Value);
+            if (item.Name.LocalName == "PackageReference")
+                project.Packages.Add(new Package(include.Value, (string?)item.Attribute("Version") ??
+                    item.Elements().FirstOrDefault(e => e.Name.LocalName == "Version")?.Value, null, project));
+        }
     }
+
+    private void ReadDiscoveredSpec(Repository repo, string path, bool nuget)
+    {
+        var owners = repo.Projects.Where(p => PathComparer.Equals(p.NuspecFile, path)).ToArray();
+        if (owners.Length == 0)
+            owners = repo.Projects.Where(p => p.PrjPath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)
+                && PathComparer.Equals(p.Path, Path.GetDirectoryName(path))).ToArray();
+        if (owners.Length > 0 && owners.All(p => !p.CanPack))
+            return;
+        owners = owners.Where(p => p.CanPack).ToArray();
+        if (owners.Length > 1)
+        {
+            foreach (var owner in owners)
+                owner.DiscoveryErrors.Add($"Ambiguous owner of {path}. Specify NuspecFile explicitly.");
+            return;
+        }
+        var project = owners.SingleOrDefault();
+        if (project == null)
+        {
+            project = new Project(repo, path);
+            repo.Projects.Add(project);
+        }
+        ReadSpec(project, path, nuget);
+    }
+
+    private void ReadSpec(Project project, string path, bool nuget)
+    {
+        try
+        {
+            var metadata = XDocument.Load(path).Root?.Elements().FirstOrDefault(e => e.Name.LocalName == "metadata");
+            var id = metadata?.Elements().FirstOrDefault(e => e.Name.LocalName == "id")?.Value.Trim();
+            var version = metadata?.Elements().FirstOrDefault(e => e.Name.LocalName == "version")?.Value.Trim();
+            if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(version))
+                throw new InvalidDataException($"Missing id or version in {path}.");
+            if (version == "$version$" && project.NuspecFile != null)
+                version = project.Version;
+            var component = new Component(id, version, nuget ? GetNugetOrgVersion(id) : PublishedVersion.Empty,
+                path, project);
+            project.Components.Add(component);
+            foreach (var dep in metadata!.Descendants().Where(e => e.Name.LocalName == "dependency"))
+                if (dep.Attribute("id") is { } depId)
+                    component.Dependencies.Add(new Package(depId.Value, (string?)dep.Attribute("version"),
+                        (string?)dep.Parent?.Attribute("targetFramework"), project, path));
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or XmlException)
+        {
+            project.DiscoveryErrors.Add(ex.Message);
+        }
+    }
+
     public PublishedVersion GetNugetOrgVersion(string packageId)
     {
         return _nugetTools.GetLatestVersionAsync(packageId, CancellationToken.None).GetAwaiter().GetResult();

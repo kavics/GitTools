@@ -118,8 +118,6 @@ GitT Status [-F|-Fetch] [-?|...]
 
 ## Components
 
-**WARNING** *Not tested with .NET Core and .NET Standard project types*
-
 Discovers nuget packages in all local repositories. If the `-R` (references) switch is on, the referenced, otherwise the emitted packages are listed. See examples:
 
 View components:
@@ -162,6 +160,8 @@ GitT - GitTools\src\GitT
 ### Usage:
 ```
 GitT Components [-D|-Diff|-Differences] [-N|-Nuget] [-P|-Prefix <prefix>] [-R|-Ref|-Refs|-References] [-?|...]
+GitT Components -G [-P <prefix>]
+GitT Components -RSIM [-Source <NuGet V3 URL or package directory>]
 ```
 
 ### Arguments:
@@ -169,5 +169,80 @@ GitT Components [-D|-Diff|-Differences] [-N|-Nuget] [-P|-Prefix <prefix>] [-R|-R
 - **Differences**: Lists packages that are different from the emitted package. Can be used only with reference.
 - **Nuget**: Fetches every emitted component version from nuget.org.
 - **Prefix** (followed by a text between quotation marks): Lists only packages whose identifier begins with this prefix.
-- **References**: Fetches every component version from nuget.org.
+- **References** lists the packages and projects referenced by each project.
+- **Graph** (`-G`) shows reverse package and project references, followed by repository dependencies.
+- **SimulateRelease** (`-RSIM`, `-RS`, `-SR`) plans releases for whole repositories.
 - **Help**: Displays this command's help text. All alternatives: ?, -?, /?, -h, -H, /h, /H, -help, --help
+
+### Planning a release
+
+Run the command from a repository root or the directory containing the repositories. It prints a plan without editing projects, building packages or publishing anything.
+
+```powershell
+GitT Components -RSIM
+GitT Components -RSIM -Source "D:\Packages"
+```
+
+By default the command queries nuget.org for the discovered package IDs. Use `-Source` to select an HTTPS NuGet V3 service index or an existing local NuGet feed. Choose the actual publication destination. An empty directory simulates a feed with no published packages. The planner checks the exact target version, including older releases. A failed lookup blocks the affected repository.
+
+GitTools treats an SDK project as a package producer when it enables `GeneratePackageOnBuild` or `PackAsTool`. The SDK defaults for `IsPackable`, package ID and version alone do not indicate a release. Explicit `IsPackable=false` or `IsPublishable=false` excludes the project, including its associated `.nuspec`. Other projects participate in the release build only when a package depends on them.
+
+`-RSIM` reads a `.nuspec` only when a package producer explicitly selects it through the `NuspecFile` property. It ignores standalone files and `<None Include="...nuspec" />` entries. A missing or malformed file selected by a producer blocks its release.
+
+The local version sets the target. For example, both `1.3.0` and `1.3.0-rc.2` target `1.3.0`. The numeric core must contain three SemVer numbers. Everything from the first hyphen onward is removed, with no automatic increment. Use a valid SemVer suffix for intermediate NuGet packages. Migrate old four-part versions explicitly before planning.
+
+| Local version | Is the final target published? | Action |
+|---|---|---|
+| `1.3.0` | No | Publish `1.3.0` |
+| `1.3.0` | Yes | Already published |
+| `1.3.0-rc.2` | No | Finalize and publish `1.3.0` |
+| `1.3.0-rc.2` | Yes | Resolve the version conflict |
+
+The workflow groups repositories into dependency stages. Repositories in the same stage can proceed independently. A later release waits only for its listed prerequisites. `READY` means the release can start now. `AFTER PREREQUISITES` means the prerequisite versions must first be verified in the target feed.
+
+`BLOCKED` entries show proposed changes for review. Resolve the reported issues and rerun the simulation with the same source before releasing an affected repository. A dependency cycle and the repositories waiting on it remain unscheduled. An independent release can still proceed.
+
+Each release covers the whole repository. Finalize the target versions, update references, and follow the build and pack order. A package needed by another project in the same repository can be staged in a temporary local feed. Test the result, publish the listed packages together and verify the entire release. Already published versions are excluded from the upload list.
+
+A repository can appear again in a final `COMMIT ONLY` stage. For example, a library repository may also contain an application that uses a plugin built against the new library. Release the library first, then the plugin. Once the plugin is available, update the application, restore, build, test and commit the changed references in the library repository. The final step requires no new package release. RSIM only describes the commit.
+
+This applies to projects outside the package build when their package provider depends directly or indirectly on the project's repository. Shared version files are listed once. A blocked provider leaves the commit in preview until its release is verified. Save the workflow before publishing so the final updates remain available after the feed changes.
+
+```text
+RELEASE WORKFLOW
+Release each repository as a unit. Independent releases can run in parallel.
+  Stage 1  Libraries [READY]
+  Stage 2  Clients [AFTER PREREQUISITES]
+
+STAGE 1  Libraries  [READY]
+  1. Prepare the final package versions
+     Acme.Core  1.3.0-rc.2 -> 1.3.0  Core\Core.csproj
+  2. Build and pack in this order
+     Build Core\Core.csproj
+     Pack Acme.Core
+  3. Run the repository tests and check the package versions and dependencies.
+  4. Publish these packages together
+     Acme.Core 1.3.0
+  5. Verify every published version in the target feed before starting dependent releases.
+
+STAGE 2  Clients  [AFTER PREREQUISITES]
+  1. Verify prerequisite releases in the target feed
+     Libraries  Acme.Core 1.3.0
+  2. Prepare the final package versions
+     Acme.Client  2.0.1 (unchanged)  Client\Client.csproj
+  3. Update dependency versions
+     Client\Client.csproj  Acme.Core  1.2.3 -> 1.3.0
+  4. Build and pack in this order
+     Build Client\Client.csproj
+     Pack Acme.Client
+  5. Run the repository tests and check the package versions and dependencies.
+  6. Publish these packages together
+     Acme.Client 2.0.1
+  7. Verify every published version in the target feed before starting dependent releases.
+```
+
+For a repository being released, simple internal package references are advanced to pending targets. Explicit pins and ranges may keep an available version. A public SDK project reference to another packable project also establishes a package dependency. Private project references affect the build order only. Other consumers are listed for review. A changed package that is already published needs a new local target.
+
+Both `-G` and `-RSIM` use the installed .NET SDK to evaluate trusted SDK projects with `dotnet msbuild` in Release configuration. They also read `.nuspec` and `packages.config` files. Use an SDK supporting MSBuild's `-getProperty` and `-getItem` options. Keep simulation separate from `-D`, `-G`, `-R` and `-P`.
+
+The command returns 0 for a complete or empty plan, 1 for an incomplete plan or execution error, and 2 for invalid option combinations. A blocked plan shows the dependency path and distinguishes cycle members from repositories waiting on them.

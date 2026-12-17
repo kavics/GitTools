@@ -5,7 +5,7 @@ namespace Kavics.GittLib.Models
     public class PublishedVersion
     {
         public DateTimeOffset PublishedDate { get; set; }
-        public string Version { get; set; }
+        public string Version { get; set; } = string.Empty;
 
         public static readonly PublishedVersion Empty =
             new PublishedVersion{Version = string.Empty, PublishedDate = DateTimeOffset.MinValue};
@@ -19,6 +19,7 @@ namespace Kavics.GittLib.Models
         public string Path { get; }
         public string Name { get; }
         public Project Project { get; }
+        public List<Package> Dependencies { get; } = new();
 
         public PublishedVersion NugetVersion { get; }
 

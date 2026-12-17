@@ -9,13 +9,15 @@ namespace Kavics.GittLib.Models
         public string Version { get; }
         public string TargetFramework { get; }
         public Project Project { get; set; }
+        public string SourcePath { get; }
 
-        public Package(string id, string version, string targetFramework, Project project)
+        public Package(string id, string? version, string? targetFramework, Project project, string? sourcePath = null)
         {
             Id = id;
-            Version = version;
-            TargetFramework = targetFramework;
+            Version = version ?? string.Empty;
+            TargetFramework = targetFramework ?? string.Empty;
             Project = project;
+            SourcePath = sourcePath ?? project.PrjPath;
         }
     }
 }

@@ -15,13 +15,20 @@ namespace Kavics.GittLib.Models
         public List<Component> Components { get; } = new List<Component>();
         public List<Package> Packages { get; } = new List<Package>();
         public List<string> ProjectReferences { get; } = new List<string>();
+        public HashSet<string> PackagedProjectReferences { get; } =
+            new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         public List<Project> Dependencies { get; } = new List<Project>();
+        public List<string> DiscoveryErrors { get; } = new();
+        public List<string> ReferenceErrors { get; } = new();
+        public string? NuspecFile { get; set; }
+        internal bool CanPack { get; set; } = true;
+        internal bool ProducesPackage { get; set; }
 
         public Project(Repository repository, string prjPath)
         {
             Repository = repository;
             PrjPath = prjPath;
-            Path = System.IO.Path.GetDirectoryName(prjPath);
+            Path = System.IO.Path.GetDirectoryName(prjPath) ?? string.Empty;
             Name = System.IO.Path.GetFileNameWithoutExtension(prjPath);
         }
     }
